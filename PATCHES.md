@@ -1,0 +1,48 @@
+# 与上游 armbian/uwe5622 的差异
+
+上游：https://github.com/armbian/uwe5622
+commit `42f2b31c8e10364213c3b284f87e8ae0fe70dd39`（GPL-2.0）
+
+未收录上游的 `reference/`（27 MB 参考补丁）、`workflow_files/`，
+以及 `unisocwcn/fw/*.hex` 内嵌固件（约 10.8 MB，见改动 2）；
+上游 README 改名为 `UPSTREAM-README.md`。
+
+## 改动
+
+1. **顶层 `Makefile`**：构建 `unisocwcn/` 的条件加入
+   `CFG_AML_WIFI_DEVICE_UWE5621` / `CFG_AML_WIFI_DEVICE_UWE5622`。
+   上游只在 Allwinner/Rockchip 配置下构建 WCN 核心，Amlogic 开关
+   不会触发构建，DKMS 会缺 `uwe5621_bsp_sdio` 模块。
+
+2. **`unisocwcn/Makefile`（Amlogic 分支）**：
+   - 注释掉 `CONFIG_WCN_DOWNLOAD_FIRMWARE_FROM_HEX`：上游 Amlogic 变体
+     把 `fw/wcnmodem.bin.hex` 内嵌进模块；改为与 Allwinner/Rockchip
+     一致，从 `/lib/firmware/wcnmodem.bin` 加载（`request_firmware`）。
+   - 注释掉两个 Amlogic 分支的 `driver_dependencies += $(firmware_target)`
+     （UWE5622 分支上游未启用 FROM_HEX 却仍依赖该目标，属上游疏漏）。
+   - 以上均未经真机验证，固件加载路径按源码 `wcn_boot.c` 推导。
+
+3. **`dkms.conf`**：改为 Amlogic 版——包名 `uwe5621ds`，
+   `CFG_AML_WIFI_DEVICE_UWE5621=y`，模块名 `uwe5621_bsp_sdio` /
+   `sprdwl_ng` / `sprdbt_tty`。
+
+4. **新增** `install.sh`、`uninstall.sh`、中文 `README.md`、`LICENSE`
+   （GPL-2.0 全文）。
+5. **Amlogic BSP 兼容垫片**（试编译时发现，主线 6.1 无
+   `linux/amlogic/aml_gpio_consumer.h`）：`wcn_boot.c`、`sdiohal_main.c`
+   用 `__has_include` 守卫该头文件；`extern_wifi_set_enable`、
+   `extern_bt_set_enable`、`wifi_irq_num`、`wifi_irq_trigger_level`、
+   `sdio_reinit`、`sdio_clk_always_on`、`sdio_set_max_reqsz` 提供弱符号
+   空桩（内核若导出真实符号则优先用真实的，上电时序交给 DT mmc-pwrseq）；
+   `mmc_power_restore_host()`（Amlogic BSP API）调用改为注释说明。
+   均未经真机验证。
+
+## 试编译记录
+
+2026-12-24：用 kernel.org Linux **6.1.170** 源码（x86_64 defconfig +
+CFG80211/WLAN/MMC/BT，`modules_prepare`）以
+`CFG_AML_WIFI_DEVICE_UWE5621=y CONFIG_WLAN_UWE5622=m CONFIG_TTY_OVERY_SDIO=m`
+编译，三个模块均成功产出：`uwe5621_bsp_sdio.ko`、`sprdwl_ng.ko`、
+`sprdbt_tty.ko`（modpost 的 undefined 警告源于未编完整内核、无
+Module.symvers，非驱动问题）。本机无 aarch64 交叉编译器，未做 arm64
+交叉编译；盒子上 DKMS 会按实际内核原生编译。

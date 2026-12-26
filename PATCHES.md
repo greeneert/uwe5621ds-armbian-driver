@@ -68,3 +68,12 @@ Module.symvers，非驱动问题）。本机无 aarch64 交叉编译器，未做
 3. ini 按天线数自动选，本机为 `wifi_56630001_3ant.ini`
    （日志 `get_board_ant_num [three_ant]`）。
 4. 每次测试冷启动；热重载报 `Driver 'sdiohal' is already registered`。
+
+2026-12-26 5G 实测补记：2.4G 连接成功（WPA2-PSK，信号 -24dBm，
+单流 NSS1）。5G（小米路由器与手机热点均试，WPA2-PSK CCMP ch40）
+关联失败：NM associating 后断开，`sprdwl_report_connection failed
+status code:1`，wpa_supplicant 报 ASSOC-REJECT status_code=1。
+已排除：随机 MAC、省电、PMF、key-mgmt、2ant/3ant ini、regdomain、
+disable_vht/disable_ht40。disable_ht=1 时能 Associated，但收不到
+EAPOL 握手、本地断开重连。结论：当前固件/驱动组合 5G 数据通路
+未通，先用 2.4G 或有线；5G 待固件/ini 校准层面解决。

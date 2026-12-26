@@ -53,4 +53,18 @@ Module.symvers，非驱动问题）。本机无 aarch64 交叉编译器，未做
 原生编译成功，产出 `uwe5621_bsp_sdio.ko`、`sprdwl_ng.ko`、`sprdbt_tty.ko`。
 实机状态：SDIO 设备 `mmc0:8800:1` 已枚举（`d0070000.mmc`），DT 含
 `sdio-pwrseq`，固件在 `/lib/firmware/uwe5621ds/` 与 `/lib/firmware/uwe5622/`，
-系统缺的只是驱动模块。模块加载与 wlan 点亮待实机确认后补记。
+系统缺的只是驱动模块。
+
+2026-12-26 实机点亮补记：模块装入
+`/lib/modules/6.18.18-trim/updates/dkms/` 并开机自加载后，`wlan0`
+出现、能扫描 WiFi（2.4G/5G 均可见，信号正常）。踩过的坑：
+1. 变体必须是 `CFG_AML_WIFI_DEVICE_UWE5621=y`（带
+   `CONFIG_SDIO_INBAND_INT`）。UWE5622 变体走 GPIO 中断，DT 无中断
+   GPIO 时 `irq num:-1, probe -22`。
+2. 固件必须是 UWE5621DS 那套 `wcnmodem.bin`（813056 字节，驱动实际
+   从 `/lib/firmware/uwe5622/wcnmodem.bin` 读，把 813056 版放该路径）。
+   947120 字节的 UWE5622 固件能下载、CP sync 能过，但
+   `get_cp2_version` 与 `WIFI_CMD_SYNC_VERSION` 超时。
+3. ini 按天线数自动选，本机为 `wifi_56630001_3ant.ini`
+   （日志 `get_board_ant_num [three_ant]`）。
+4. 每次测试冷启动；热重载报 `Driver 'sdiohal' is already registered`。

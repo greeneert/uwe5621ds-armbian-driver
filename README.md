@@ -3,17 +3,20 @@
 紫光（Unisoc/Spreadtrum）UWE5621DS 无线芯片的 Linux 内核驱动，DKMS 形式，
 针对 Amlogic S905L3(B) 盒子（如创维 E900V22E / E900V22C_S905L3(B)）。
 已验证可编译的内核：Armbian Linux **6.1** 系列，以及飞牛OS（FnOS）
-**6.18.18-trim**（2026-12-26 在 E900V22E 实机上原生编译，三个模块均产出；
-SDIO 设备已枚举、固件与 headers 均在系统内，模块加载与 wlan 点亮待实机确认）。
+**6.18.18-trim**（2026-12-26 在 E900V22E 实机验证：编译、安装、开机
+自加载后 `wlan0` 出现并能扫描到周围 WiFi，2.4G/5G 均可见）。
 安装后生成三个模块：
 
 - `uwe5621_bsp_sdio` —— WCN 核心（SDIO）
 - `sprdwl_ng` —— WiFi 驱动（cfg80211）
 - `sprdbt_tty` —— 蓝牙 TTY
 
-> ⚠️ **未经真机验证**：本仓库在组装时只做了源码适配与编译验证（见下），
-> 没有在 E900V22E 实机上点亮过 WiFi。能不能用还取决于你盒子的 DTB 是否
-> 描述了 WiFi 的 SDIO 总线与上电时序（见「排查」）。
+> ✅ **已真机验证**（E900V22E + 飞牛OS 6.18.18-trim，2026-12-26）：
+> 关键点是变体必须用 `CFG_AML_WIFI_DEVICE_UWE5621=y`（带 SDIO 带内
+> 中断），固件必须用 UWE5621DS 那套 `wcnmodem.bin`（813056 字节，
+> chipid 0x56630001）；用 UWE5622 变体或 947120 字节固件都会
+> `WIFI_CMD_SYNC_VERSION` 超时、不出 wlan0。装完请重启冷启动加载，
+> 不要热重载（vendor 驱动重载会报 sdiohal already registered）。
 
 ## 安装
 

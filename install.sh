@@ -55,7 +55,10 @@ fetch_fw() {  # $1=文件名
   [ "$ok" = 1 ] || { echo "  警告: $name 下载失败, 请手动放到 /lib/firmware/" >&2; return 1; }
   local dest
   for dest in "/lib/firmware/$name" "/lib/firmware/uwe5622/$name" "/lib/firmware/uwe5621ds/$name"; do
-    if [ -e "$dest" ] && [ "$FORCE_FW" != 1 ]; then
+    # 已有 wcnmodem.bin 若是 UWE5622 那套(947120B)必须换掉, 否则 sync 超时
+    if [ "$name" = wcnmodem.bin ] && [ -e "$dest" ] && [ "$(stat -c%s "$dest")" = 947120 ]; then
+      cp "/tmp/$name.tmp" "$dest"; echo "  替换错误固件 $dest (947120 -> UWE5621DS 版)"
+    elif [ -e "$dest" ] && [ "$FORCE_FW" != 1 ]; then
       echo "  保留已有 $dest"
     else
       cp "/tmp/$name.tmp" "$dest"; echo "  安装 $dest"
@@ -100,7 +103,7 @@ modprobe sprdwl_ng || echo "sprdwl_ng 加载失败, 看 dmesg" >&2
 modprobe sprdbt_tty || true
 
 echo
-echo "完成。验证:"
+echo "完成。请重启一次冷启动加载 (热重载 vendor 驱动状态清不干净), 重启后验证:"
 echo "  ls /sys/bus/sdio/devices/   # 应能看到 SDIO 设备"
 echo "  ip link                     # 应出现 wlan0"
 echo "  dmesg | grep -iE 'uwe|sprd|wcn|sdio' | tail -30"

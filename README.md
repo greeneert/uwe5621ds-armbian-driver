@@ -88,3 +88,15 @@ sudo bash uninstall.sh
   安装/卸载脚本。
 - 固件二进制**不在本仓库内**，安装时从 armbian/firmware 下载，
   其许可归原厂商/该仓库所有。
+
+## 飞牛OS 实机验证（2026-12-26, E900V22E）
+
+- 内核 6.18.18-trim，2.4G/5G 均可连，5G VHT80 双流，冷启动自动连 5G，
+  拔网线独立工作。
+- 源码为 ophub unifreq/linux-6.18.y 的 uwe5622 驱动（armbian/uwe5622 版
+  5G 关联失败），cfg80211 兼容阈值已适配 trim 内核 API。
+- 固件必须 UWE5621DS 版 wcnmodem.bin（813056 字节，放
+  /lib/firmware/uwe5621ds/），947120 字节的 UWE5622 版会导致同步超时，
+  install.sh 会自动替换。
+- 系统更新后：DKMS AUTOINSTALL 会在新内核 headers 就绪时自动重编；
+  若 wlan0 不见，先装新内核 headers 再重跑 `sudo bash install.sh` 并重启。

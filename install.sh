@@ -89,6 +89,16 @@ dkms add -m "$PKG" -v "$VER"
 dkms install -m "$PKG" -v "$VER" -k "$KVER"
 depmod -a "$KVER"
 
+echo "== NetworkManager 加固 (固定 MAC / 关省电, 避免关联失败误报密码错误) =="
+mkdir -p /etc/NetworkManager/conf.d
+cat > /etc/NetworkManager/conf.d/99-uwe5621ds.conf <<'NMEOF'
+[device]
+wifi.scan-rand-mac-address=no
+[connection]
+wifi.mac-address-randomization=1
+wifi.powersave=2
+NMEOF
+
 echo "== 开机自加载 =="
 cat > /etc/modules-load.d/uwe5621ds.conf <<'EOF'
 uwe5621_bsp_sdio
@@ -103,6 +113,8 @@ modprobe sprdwl_ng || echo "sprdwl_ng 加载失败, 看 dmesg" >&2
 modprobe sprdbt_tty || true
 
 echo
+echo "DKMS 已注册 AUTOINSTALL: 系统更新换内核后, 只要新内核带 headers,"
+echo "DKMS 会自动重编; 若更新后 wlan0 不见, 先确认 headers 已装, 再重跑本脚本。"
 echo "完成。请重启一次冷启动加载 (热重载 vendor 驱动状态清不干净), 重启后验证:"
 echo "  ls /sys/bus/sdio/devices/   # 应能看到 SDIO 设备"
 echo "  ip link                     # 应出现 wlan0"

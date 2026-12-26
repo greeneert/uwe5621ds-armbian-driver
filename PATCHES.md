@@ -46,3 +46,11 @@ CFG80211/WLAN/MMC/BT，`modules_prepare`）以
 `sprdbt_tty.ko`（modpost 的 undefined 警告源于未编完整内核、无
 Module.symvers，非驱动问题）。本机无 aarch64 交叉编译器，未做 arm64
 交叉编译；盒子上 DKMS 会按实际内核原生编译。
+
+2026-12-26：创维 E900V22E（s905l3b）飞牛OS 实机，内核 **6.18.18-trim**
+（Debian 12，headers 在 `/usr/src/linux-headers-6.18.18-trim`），以
+`CFG_AML_WIFI_DEVICE_UWE5621=y CONFIG_WLAN_UWE5622=m CONFIG_TTY_OVERY_SDIO=m`
+原生编译成功，产出 `uwe5621_bsp_sdio.ko`、`sprdwl_ng.ko`、`sprdbt_tty.ko`。
+实机状态：SDIO 设备 `mmc0:8800:1` 已枚举（`d0070000.mmc`），DT 含
+`sdio-pwrseq`，固件在 `/lib/firmware/uwe5621ds/` 与 `/lib/firmware/uwe5622/`，
+系统缺的只是驱动模块。模块加载与 wlan 点亮待实机确认后补记。

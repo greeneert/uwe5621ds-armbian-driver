@@ -1,5 +1,6 @@
 #!/bin/bash
-# UWE5621DS WiFi driver installer for Armbian (Amlogic S905L3 / E900V22E, kernel 6.1)
+# UWE5621DS WiFi driver installer for Armbian / FnOS (Amlogic S905L3 / E900V22E)
+# Verified building on Armbian kernel 6.1 and FnOS 6.18.18-trim.
 # Usage: sudo ./install.sh [--force-firmware] [--ini wifi_2355b001_1ant.ini]
 set -euo pipefail
 
@@ -22,8 +23,8 @@ done
 KVER="$(uname -r)"
 echo "内核: $KVER  架构: $(uname -m)"
 case "$KVER" in
-  6.1.*) ;;
-  *) echo "警告: 本驱动针对 6.1 内核, 当前是 $KVER, 继续尝试 DKMS 编译。" >&2 ;;
+  6.1.*|6.18.*-trim) ;;
+  *) echo "警告: 本驱动已验证 6.1 与飞牛 6.18-trim, 当前是 $KVER, 继续尝试 DKMS 编译。" >&2 ;;
 esac
 
 echo "== 安装依赖 (dkms / 内核头文件 / 编译工具) =="

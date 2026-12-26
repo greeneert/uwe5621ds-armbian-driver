@@ -1,8 +1,11 @@
-# UWE5621DS WiFi 驱动（Armbian / Amlogic S905L3 / 内核 6.1）
+# UWE5621DS WiFi 驱动（Armbian / 飞牛OS / Amlogic S905L3）
 
 紫光（Unisoc/Spreadtrum）UWE5621DS 无线芯片的 Linux 内核驱动，DKMS 形式，
-针对 Amlogic S905L3(B) 盒子（如创维 E900V22E / E900V22C_S905L3(B)）上运行的
-Armbian、Linux 内核 **6.1** 系列。安装后生成三个模块：
+针对 Amlogic S905L3(B) 盒子（如创维 E900V22E / E900V22C_S905L3(B)）。
+已验证可编译的内核：Armbian Linux **6.1** 系列，以及飞牛OS（FnOS）
+**6.18.18-trim**（2026-12-26 在 E900V22E 实机上原生编译，三个模块均产出；
+SDIO 设备已枚举、固件与 headers 均在系统内，模块加载与 wlan 点亮待实机确认）。
+安装后生成三个模块：
 
 - `uwe5621_bsp_sdio` —— WCN 核心（SDIO）
 - `sprdwl_ng` —— WiFi 驱动（cfg80211）
@@ -14,7 +17,7 @@ Armbian、Linux 内核 **6.1** 系列。安装后生成三个模块：
 
 ## 安装
 
-在盒子的 Armbian 里执行（需要有线网络或已联网）：
+在盒子的 Armbian 或飞牛OS 里执行（需要有线网络或已联网）：
 
 ```bash
 git clone https://github.com/greeneert/uwe5621ds-armbian-driver.git

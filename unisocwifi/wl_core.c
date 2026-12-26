@@ -30,13 +30,17 @@
 #include "msg.h"
 #include "txrx.h"
 #include "debug.h"
+#include <linux/moduleparam.h>
 #include "dbg_ini_util.h"
 #include "tcp_ack.h"
 
-/* Errors are logged by default; lower to 0 or raise for debugging. */
+#ifdef WL_CONFIG_DEBUG
 int sprdwl_debug_level = L_ERR;
+#else
+int sprdwl_debug_level = L_NONE;
+#endif
+/* Log level, adjustable at runtime */
 module_param_named(debug_level, sprdwl_debug_level, int, 0644);
-MODULE_PARM_DESC(debug_level, "Log level: 0=none, 1=error (default), 2=warn, 3=info, 4=debug");
 
 struct device *sprdwl_dev;
 static void adjust_debug_level(char *buf, unsigned char offset)
@@ -569,27 +573,8 @@ static int wifi_exception_event(void)
 	return 0;
 }
 
-/* The reset tore the interface down; a new probe sets it up on the restarted chip. */
-static void sprdwl_reprobe(struct work_struct *work)
-{
-	/* device_reprobe() does not report a failed probe. device_is_bound() is exported since Linux 6.12. */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
-	if (device_reprobe(sprdwl_dev) || !device_is_bound(sprdwl_dev))
-#else
-	if (device_reprobe(sprdwl_dev) || !sprdwl_dev->driver)
-#endif
-		wl_err("cp2 reset: probing again failed\n");
-}
-
-static DECLARE_WORK(sprdwl_reprobe_work, sprdwl_reprobe);
-
 static int wifi_reset_callback(struct notifier_block *nb, unsigned long event, void *v)
 {
-	if (event == MARLIN_CP2_STS_READY) {
-		schedule_work(&sprdwl_reprobe_work);
-		return NOTIFY_OK;
-	}
-
 	sprdwl_wifi_reset();
 	wifi_exception_event();
 	return NOTIFY_OK;
@@ -786,9 +771,6 @@ static int __init unisoc_wlan_init(void)
 static void __exit unisoc_wlan_exit(void)
 {
     platform_driver_unregister(&sprdwl_driver);
-#ifdef CP2_RESET_SUPPORT
-    cancel_work_sync(&sprdwl_reprobe_work);
-#endif
     platform_device_del(unisoc_pdev);
 }
 

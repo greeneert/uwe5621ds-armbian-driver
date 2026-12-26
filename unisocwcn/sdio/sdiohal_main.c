@@ -31,6 +31,7 @@
 #endif
 #include <linux/of_platform.h>
 #include <linux/pm_runtime.h>
+#include <linux/scatterlist.h>
 #include <linux/mmc/card.h>
 #include <linux/mmc/core.h>
 #include <linux/mmc/host.h>
@@ -46,21 +47,57 @@
 #endif
 
 #ifdef CONFIG_AML_BOARD
-#if defined(__has_include) && __has_include(<linux/amlogic/aml_gpio_consumer.h>)
 #include <linux/amlogic/aml_gpio_consumer.h>
-#else
-/* Mainline/ophub kernels have no Amlogic BSP header; see PATCHES.md. */
-#ifndef GPIO_IRQ_LOW
-#define GPIO_IRQ_LOW 0
-#define GPIO_IRQ_HIGH 1
-#endif
-#endif
 
 extern int wifi_irq_num(void);
 extern int wifi_irq_trigger_level(void);
 extern void sdio_reinit(void);
 extern void sdio_clk_always_on(int on);
 extern void sdio_set_max_reqsz(unsigned int size);
+
+/* Mainline meson: mmc_power_* helpers are not exported to modules.
+ * Use mmc_hw_reset (exported) for restore/up; power_off/save become no-ops
+ * (chip EN is driven by extern_wifi_set_enable / pwrseq reset-gpios).
+ */
+static inline void sdiohal_claimed_hw_reset(struct mmc_host *host)
+{
+	struct sdio_func *f = host->card ? host->card->sdio_func[0] : NULL;
+
+	if (f)
+		sdio_claim_host(f);
+	mmc_hw_reset(host->card);
+	if (f)
+		sdio_release_host(f);
+}
+
+static inline void sdiohal_mmc_power_restore_host(struct mmc_host *host)
+{
+	/* 6.18+: mmc_hw_reset(struct mmc_card *) */
+	if (host && host->card)
+		sdiohal_claimed_hw_reset(host);
+}
+
+static inline void sdiohal_mmc_power_up(struct mmc_host *host, u32 ocr)
+{
+	(void)ocr;
+	if (host && host->card)
+		sdiohal_claimed_hw_reset(host);
+}
+
+static inline void sdiohal_mmc_power_off(struct mmc_host *host)
+{
+	(void)host;
+}
+
+static inline void sdiohal_mmc_power_save_host(struct mmc_host *host)
+{
+	(void)host;
+}
+
+#define mmc_power_restore_host sdiohal_mmc_power_restore_host
+#define mmc_power_up sdiohal_mmc_power_up
+#define mmc_power_off sdiohal_mmc_power_off
+#define mmc_power_save_host sdiohal_mmc_power_save_host
 #endif
 
 //#ifdef CONFIG_RK_BOARD
@@ -193,7 +230,7 @@ static void sdiohal_abort(void)
 
 	sdiohal_info("sdiohal_abort\n");
 
-#ifdef CONFIG_ARCH_SUNXI
+#ifdef CONFIG_AW_BOARD
 	sprdwcn_bus_set_carddump_status(true);
 	return;
 #endif
@@ -210,6 +247,85 @@ static void sdiohal_abort(void)
 	sdiohal_info("after abort, SDIO_VER_CCCR:0x%x\n", val);
 
 	sdio_release_host(p_data->sdio_func[FUNC_0]);
+}
+
+unsigned int sdiohal_rx_xfer_limit;
+module_param_named(xfer_max, sdiohal_rx_xfer_limit, uint, 0644);
+MODULE_PARM_DESC(xfer_max,
+		 "Max bytes per SDIO RX read (0: 1536 on dram-access-quirk hosts, else 32768)");
+
+unsigned int sdiohal_tx_xfer_limit;
+module_param_named(tx_xfer_max, sdiohal_tx_xfer_limit, uint, 0644);
+MODULE_PARM_DESC(tx_xfer_max,
+		 "Max bytes per packed SDIO TX write (0: 65536 on hosts without the dram-access quirk, else same as xfer_max)");
+
+/*
+ * The build selects RX polling on Amlogic boards.  Hosts that support SDIO
+ * interrupts (cap-sdio-irq) can use in-band interrupts instead.
+ */
+static int sdiohal_irq_type_param = -1;
+module_param_named(irq_type, sdiohal_irq_type_param, int, 0444);
+MODULE_PARM_DESC(irq_type,
+		 "RX interrupt mode: 1 in-band SDIO interrupt, 2 polling (-1: build default)");
+
+static void sdiohal_init_host_tuning(struct mmc_host *host)
+{
+	bool quirk = of_property_read_bool(mmc_dev(host)->of_node,
+					   "amlogic,dram-access-quirk");
+
+	if (!sdiohal_rx_xfer_limit)
+		sdiohal_rx_xfer_limit = quirk ? SDIOHAL_XFER_MAX_QUIRK :
+					SDIOHAL_RX_XFER_MAX_DEFAULT;
+	if (!sdiohal_tx_xfer_limit && !quirk)
+		sdiohal_tx_xfer_limit = SDIOHAL_TX_XFER_MAX_DEFAULT;
+	sdiohal_rx_init_tuning(quirk);
+
+	sdiohal_info("%s: %sdram-access quirk, rx xfer max %u, tx xfer max %u\n",
+		     mmc_hostname(host), quirk ? "" : "no ",
+		     sdiohal_rx_xfer_max(), sdiohal_tx_xfer_max());
+}
+
+/* RX refusal recovery: CMD53 read claiming @claim blocks, transfer 3, then CCCR abort */
+void sdiohal_crafted_read(unsigned int claim)
+{
+	struct sdiohal_data_t *p_data = sdiohal_get_data();
+	struct sdio_func *func = p_data->sdio_func[FUNC_1];
+	struct mmc_host *host = func->card->host;
+	struct mmc_request mrq = {};
+	struct mmc_command cmd = {};
+	struct mmc_data data = {};
+	struct scatterlist sg;
+	unsigned char *buf;
+	int aerr = 0;
+	unsigned int *w;
+
+	buf = kzalloc(1536, GFP_KERNEL);
+	if (!buf)
+		return;
+	sg_init_one(&sg, buf, 1536);
+	data.blksz = 512;
+	data.blocks = 3;
+	data.flags = MMC_DATA_READ;
+	data.sg = &sg;
+	data.sg_len = 1;
+	cmd.opcode = 53;
+	cmd.arg = (1 & 0x7) << 28;	/* read, fn1 */
+	cmd.arg |= 1 << 27;		/* block mode */
+	cmd.arg |= (SDIOHAL_PK_MODE_ADDR & 0x1FFFF) << 9;	/* fixed address */
+	cmd.arg |= claim & 0x1FF;
+	cmd.flags = MMC_RSP_SPI_R5 | MMC_RSP_R5 | MMC_CMD_ADTC;
+	mrq.cmd = &cmd;
+	mrq.data = &data;
+	sdio_claim_host(func);
+	mmc_set_data_timeout(&data, func->card);
+	mmc_wait_for_req(host, &mrq);
+	sdio_writeb(p_data->sdio_func[FUNC_0], VAL_ABORT_TRANS, SDIOHAL_CCCR_ABORT, &aerr);
+	sdio_release_host(func);
+	w = (unsigned int *)buf;
+	pr_debug("rx_recov: crafted claim=%u cmd_err=%d dat_err=%d xfered=%u abort_err=%d h=%16ph w380=%08x w381=%08x w382=%08x w383=%08x\n",
+		 claim, cmd.error, data.error, data.bytes_xfered, aerr, buf,
+		 w[380], w[381], w[382], w[383]);
+	kfree(buf);
 }
 
 /* Get Success Transfer pac num Before Abort */
@@ -809,10 +925,8 @@ int sdiohal_writel(unsigned int system_addr, void *buf)
 		return -1;
 
 #ifdef CONFIG_ARCH_SUNXI
-	if (p_data->dt_rw_fail) {
-		sdiohal_card_unlock(p_data);
+	if (p_data->dt_rw_fail)
 		return -1;
-	}
 #endif
 
 	sdiohal_resume_check();
@@ -856,10 +970,8 @@ int sdiohal_readl(unsigned int system_addr, void *buf)
 		return -1;
 
 #ifdef CONFIG_ARCH_SUNXI
-	if (p_data->dt_rw_fail) {
-		sdiohal_card_unlock(p_data);
+	if (p_data->dt_rw_fail)
 		return -1;
-	}
 #endif
 
 	sdiohal_resume_check();
@@ -956,10 +1068,8 @@ int sdiohal_dt_write(unsigned int system_addr,
 		return -1;
 
 #ifdef CONFIG_ARCH_SUNXI
-	if (p_data->dt_rw_fail) {
-		sdiohal_card_unlock(p_data);
+	if (p_data->dt_rw_fail)
 		return -1;
-	}
 #endif
 
 	sdiohal_resume_check();
@@ -1016,10 +1126,8 @@ int sdiohal_dt_read(unsigned int system_addr, void *buf,
 		return -1;
 
 #ifdef CONFIG_ARCH_SUNXI
-	if (p_data->dt_rw_fail) {
-		sdiohal_card_unlock(p_data);
+	if (p_data->dt_rw_fail)
 		return -1;
-	}
 #endif
 
 	sdiohal_resume_check();
@@ -1125,8 +1233,6 @@ void sdiohal_set_carddump_status(unsigned int flag)
 			(p_data->irq_num > 0))
 			disable_irq(p_data->irq_num);
 		sdiohal_info("disable rx int for dump\n");
-	} else {
-		p_data->dt_rw_fail = 0;
 	}
 
 #if SDIO_DUMP_CHANNEL_DATA
@@ -1428,6 +1534,10 @@ static int sdiohal_parse_dt(void)
 		p_data->blk_size = true;
 #endif
 
+	if (sdiohal_irq_type_param == SDIOHAL_RX_INBAND_IRQ ||
+	    sdiohal_irq_type_param == SDIOHAL_RX_POLLING)
+		p_data->irq_type = sdiohal_irq_type_param;
+
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
 	sdiohal_info("%s adma_tx:%d, adma_rx:%d, pwrseq:%d, irq type:%s, "
 		     "gpio_num:%p, blksize:%d\n",
@@ -1549,7 +1659,7 @@ static void sdiohal_irq_handler_data(struct sdio_func *func)
 	sdiohal_rx_up();
 }
 
-static int sdiohal_suspend(struct device *dev)
+static int __maybe_unused sdiohal_suspend(struct device *dev)
 {
 	struct sdiohal_data_t *p_data = sdiohal_get_data();
 	struct mchn_ops_t *sdiohal_ops;
@@ -1619,7 +1729,7 @@ static int sdiohal_suspend(struct device *dev)
 	return 0;
 }
 
-static int sdiohal_resume(struct device *dev)
+static int __maybe_unused sdiohal_resume(struct device *dev)
 {
 	struct sdiohal_data_t *p_data = sdiohal_get_data();
 	struct mchn_ops_t *sdiohal_ops;
@@ -1982,6 +2092,7 @@ static int sdiohal_probe(struct sdio_func *func,
 		return -1;
 	}
 	sdiohal_debug("get host ok!!!");
+	sdiohal_init_host_tuning(p_data->sdio_dev_host);
 
 	atomic_set(&p_data->xmit_start, 1);
 
@@ -2183,52 +2294,6 @@ void sdiohal_remove_card(void)
 	sdiohal_unlock_scan_ws();
 }
 
-/*
- * Power-cycle the chip through the MMC core and enable function 1 again.
- * On boards with an mmc-pwrseq this pulses the chip's reset line, the same
- * as unbinding and rebinding the SDIO host. Only used while powering the
- * chip up, before the SDIO interrupt is claimed and before firmware is loaded.
- */
-int sdiohal_hw_reset_card(void)
-{
-	struct sdiohal_data_t *p_data = sdiohal_get_data();
-	struct sdio_func *func;
-	int ret;
-
-	if (!p_data || !WCN_CARD_EXIST(&p_data->xmit_cnt) ||
-	    !p_data->sdio_func[FUNC_1])
-		return -ENODEV;
-	func = p_data->sdio_func[FUNC_1];
-
-	sdiohal_info("%s: power-cycling the chip\n", __func__);
-	sdio_claim_host(func);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0)
-	ret = mmc_hw_reset(func->card);
-#else
-	ret = mmc_hw_reset(func->card->host);
-#endif
-	/* > 0: the core chose to remove and re-detect the card instead */
-	if (ret > 0)
-		ret = -EBUSY;
-	if (!ret) {
-		ret = sdio_enable_func(func);
-		if (!ret)
-			ret = sdio_set_block_size(func, SDIOHAL_BLK_SIZE);
-		func->max_blksize = SDIOHAL_BLK_SIZE;
-	}
-	sdio_release_host(func);
-
-	if (ret) {
-		sdiohal_err("%s failed: %d\n", __func__, ret);
-		return ret;
-	}
-
-	sdiohal_set_cp_pin_status();
-	sdiohal_enable_slave_irq();
-
-	return 0;
-}
-
 int sdiohal_scan_card(void)
 {
 	struct sdiohal_data_t *p_data = sdiohal_get_data();
@@ -2262,8 +2327,8 @@ int sdiohal_scan_card(void)
 		 * But will reset sdio host, sdio slave need to be reset.
 		 * If reset pin NC, don't need to reset sdio slave.
 		 */
-		/* mmc_power_restore_host() is an Amlogic BSP API absent from
-		 * mainline/ophub kernels; power is handled by DT mmc-pwrseq. */
+		if (p_data->sdio_dev_host != NULL)
+			mmc_power_restore_host(p_data->sdio_dev_host);
 		if (p_data->irq_type == SDIOHAL_RX_INBAND_IRQ) {
 			/* disable auto clock, sdio clock will be always on. */
 			sdio_clk_always_on(1);
@@ -2292,23 +2357,6 @@ int sdiohal_scan_card(void)
 		} else
 			pm_runtime_put_noidle(&func->dev);
 		/* calling rescan callback to inform download */
-		if (scan_card_notify != NULL)
-			scan_card_notify();
-		sdiohal_info("scan end!\n");
-		return 0;
-#endif
-
-#ifdef CONFIG_AW_BOARD
-		/*
-		 * sdiohal_remove_card() leaves the card and this driver in
-		 * place here, so registering the driver again below would
-		 * fail. Reset the chip instead and report the card as a
-		 * probe does.
-		 */
-		ret = sdiohal_hw_reset_card();
-		if (ret)
-			return ret;
-		atomic_set(&p_data->xmit_start, 1);
 		if (scan_card_notify != NULL)
 			scan_card_notify();
 		sdiohal_info("scan end!\n");
@@ -2386,6 +2434,8 @@ int sdiohal_init(void)
 	}
 	p_data->printlog_txchn = SDIO_CHANNEL_NUM;
 	p_data->printlog_rxchn = SDIO_CHANNEL_NUM;
+	init_completion(&p_data->scan_done);
+	init_completion(&p_data->remove_done);
 	/* card not ready */
 	atomic_set(&p_data->xmit_cnt, SDIOHAL_REMOVE_CARD_VAL);
 	sdiohal_data = p_data;
@@ -2424,6 +2474,8 @@ void sdiohal_exit(void)
 #ifdef CONFIG_DEBUG_FS
 	sdiohal_debug_deinit();
 #endif
+	/* always unregister so reload without cold-cycle can work */
+	sdio_unregister_driver(&sdiohal_driver);
 	if (WCN_CARD_EXIST(&p_data->xmit_cnt)) {
 		sdiohal_info("Already exist card!\n");
 		sdiohal_remove_card();

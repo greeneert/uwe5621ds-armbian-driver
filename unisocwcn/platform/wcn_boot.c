@@ -67,35 +67,13 @@ EXPORT_SYMBOL(__stack_chk_guard);
 #endif
 
 #ifdef CONFIG_AML_BOARD
-#if defined(__has_include) && __has_include(<linux/amlogic/aml_gpio_consumer.h>)
 #include <linux/amlogic/aml_gpio_consumer.h>
-#else
-/* Mainline/ophub kernels have no Amlogic BSP header; see PATCHES.md. */
-#ifndef GPIO_IRQ_LOW
-#define GPIO_IRQ_LOW 0
-#define GPIO_IRQ_HIGH 1
-#endif
-#endif
 
 extern int wifi_irq_trigger_level(void);
 #ifdef CONFIG_WCN_RESET_PIN_CONNECTED
 extern void extern_bt_set_enable(int is_on);
 #endif
 extern void extern_wifi_set_enable(int is_on);
-
-/*
- * Weak fallbacks for Amlogic BSP helpers (aml_wifi) that mainline/ophub
- * kernels do not provide. If the running kernel exports the real symbols,
- * they win; otherwise power sequencing is left to the DT mmc-pwrseq and
- * these become no-ops. Unverified on real hardware; see PATCHES.md.
- */
-__weak int wifi_irq_num(void) { return -1; }
-__weak int wifi_irq_trigger_level(void) { return GPIO_IRQ_HIGH; }
-__weak void extern_wifi_set_enable(int is_on) { (void)is_on; }
-__weak void extern_bt_set_enable(int is_on) { (void)is_on; }
-__weak void sdio_reinit(void) {}
-__weak void sdio_clk_always_on(int on) { (void)on; }
-__weak void sdio_set_max_reqsz(unsigned int size) { (void)size; }
 #endif
 
 #ifdef CONFIG_HISI_BOARD
@@ -136,7 +114,11 @@ static char *wcn_fw_path[WCN_FW_MAX_PATH_NUM] = {
 	UNISOC_FW_PATH_DEFAULT,		/* most of projects */
 	"/lib/firmware/"		/* allwinner r328... */
 };
+#ifdef CONFIG_AML_BOARD
+#define WCN_FW_NAME	"uwe5621ds/wcnmodem.bin"
+#else
 #define WCN_FW_NAME	"wcnmodem.bin"
+#endif
 #define GNSS_FW_NAME	"gnssmodem.bin"
 
 #ifndef REG_PMU_APB_XTL_WAIT_CNT0
@@ -461,7 +443,6 @@ unsigned int marlin_get_wcn_chipid(void)
 	ret = sprdwcn_bus_reg_read(CHIPID_REG, &chip_id, 4);
 	if (ret < 0) {
 		WCN_ERR("marlin read chip ID fail, ret=%d\n", ret);
-		chip_id = 0;
 		return 0;
 	}
 
@@ -470,8 +451,6 @@ unsigned int marlin_get_wcn_chipid(void)
 	ret = sprdwcn_bus_reg_read(CHIPID_REG_M3E, &chip_id, 4);
 	if (ret < 0) {
 		WCN_ERR("read marlin3E chip id fail, ret=%d\n", ret);
-		/* don't cache a partial read; the next call reads again */
-		chip_id = 0;
 		return 0;
 	}
 
@@ -480,7 +459,6 @@ unsigned int marlin_get_wcn_chipid(void)
 		ret = sprdwcn_bus_reg_read(CHIPID_REG_M3_M3L, &chip_id, 4);
 		if (ret < 0) {
 			WCN_ERR("read marlin3 chip id fail, ret=%d\n", ret);
-			chip_id = 0;
 			return 0;
 		}
 	}
@@ -1454,14 +1432,12 @@ OUT:
 #ifdef CONFIG_AW_BOARD
 static void marlin_bt_wake_int_en(void)
 {
-	if (marlin_dev->bt_wake_host_int_num)
-		enable_irq(marlin_dev->bt_wake_host_int_num);
+	enable_irq(marlin_dev->bt_wake_host_int_num);
 }
 
 static void marlin_bt_wake_int_dis(void)
 {
-	if (marlin_dev->bt_wake_host_int_num)
-		disable_irq(marlin_dev->bt_wake_host_int_num);
+	disable_irq(marlin_dev->bt_wake_host_int_num);
 }
 
 static irqreturn_t marlin_bt_wake_int_isr(int irq, void *para)
@@ -1482,14 +1458,8 @@ static int __maybe_unused marlin_registsr_bt_wake(struct device *dev)
 
 	np = of_find_compatible_node(NULL, NULL, "allwinner,sunxi-btlpm");
 	if (!np) {
-		/*
-		 * Optional: mainline device trees (Orange Pi Zero2/Zero3,
-		 * WalnutPi, ...) do not describe the BT_WAKE_AP pin. The chip
-		 * works without it, only Bluetooth cannot wake the host from
-		 * suspend. Not an error.
-		 */
-		WCN_INFO("no allwinner,sunxi-btlpm node, bt_hostwake irq not used\n");
-		return -ENODEV;
+		WCN_ERR("dts node for bt_wake not found");
+		return -EINVAL;
 	}
 	bt_wake_host_gpio = fwnode_gpiod_get_index(of_fwnode_handle(np),
 				"bt_hostwake", 0, GPIOD_IN, "bt-wake-host-gpio");
@@ -1536,14 +1506,8 @@ static int __maybe_unused marlin_registsr_bt_wake(struct device *dev)
 
 	np = of_find_compatible_node(NULL, NULL, "allwinner,sunxi-btlpm");
 	if (!np) {
-		/*
-		 * Optional: mainline device trees (Orange Pi Zero2/Zero3,
-		 * WalnutPi, ...) do not describe the BT_WAKE_AP pin. The chip
-		 * works without it, only Bluetooth cannot wake the host from
-		 * suspend. Not an error.
-		 */
-		WCN_INFO("no allwinner,sunxi-btlpm node, bt_hostwake irq not used\n");
-		return -ENODEV;
+		WCN_ERR("dts node for bt_wake not found");
+		return -EINVAL;
 	}
 	bt_wake_host_gpio = of_get_named_gpio(np, "bt_hostwake", 0);
 	if (!gpio_is_valid(bt_wake_host_gpio)) {
@@ -2901,19 +2865,62 @@ void marlin_chip_en(bool enable, bool reset)
 #endif
 
 #ifdef CONFIG_AW_BOARD
-	if (enable) {
-		if (chip_en_count == 0) {
-			msleep(100);
-			WCN_INFO("marlin chip en dummy pull up -- need manually set GPIO \n");
+	/* Amlogic: pulse the /sdio-pwrseq reset-gpios instead of AW dummy */
+	{
+		static struct gpio_desc *wifi_rst;
+		static bool wifi_rst_tried;
+
+		if (!wifi_rst_tried) {
+			struct device_node *np = of_find_node_by_name(NULL, "sdio-pwrseq");
+
+			wifi_rst_tried = true;
+			if (np) {
+				wifi_rst = fwnode_gpiod_get_index(of_fwnode_handle(np),
+								  "reset", 0,
+								  GPIOD_ASIS |
+								  GPIOD_FLAGS_BIT_NONEXCLUSIVE,
+								  "uwe5622-wifi-en");
+				of_node_put(np);
+				if (IS_ERR(wifi_rst)) {
+					WCN_ERR("sdio-pwrseq reset gpio get err %ld\n",
+						PTR_ERR(wifi_rst));
+					wifi_rst = NULL;
+				} else if (wifi_rst) {
+					WCN_INFO("marlin chip_en bound to sdio-pwrseq reset\n");
+				}
+			} else {
+				WCN_ERR("sdio-pwrseq DT node not found\n");
+			}
 		}
-		chip_en_count++;
-	} else {
-		chip_en_count--;
-		if (chip_en_count == 0) {
-			WCN_INFO("marlin chip en dummy pull down -- need manually set GPIO \n");
+
+		if (wifi_rst) {
+			/* Skip pulse: without mmc remove/rescan, pulse yields sdiohal -110. */
+			if (enable) {
+				if (chip_en_count == 0) {
+					msleep(100);
+					WCN_INFO("marlin chip en: kept up by pwrseq\n");
+				}
+				chip_en_count++;
+			} else {
+				chip_en_count--;
+				if (chip_en_count == 0)
+					WCN_INFO("marlin chip en skip pulse pull down\n");
+			}
+			return;
 		}
+		if (enable) {
+			if (chip_en_count == 0) {
+				msleep(100);
+				WCN_INFO("marlin chip en dummy pull up, set GPIO manually\n");
+			}
+			chip_en_count++;
+		} else {
+			chip_en_count--;
+			if (chip_en_count == 0)
+				WCN_INFO("marlin chip en dummy pull down, set GPIO manually\n");
+		}
+		return;
 	}
-	return;
 #endif
 
 	/*
@@ -2984,8 +2991,6 @@ void marlin_cp2_reset(void)
 	marlin_dev->first_power_on_flag = 0;
 	marlin_set_power(MARLIN_WIFI, false);
 	marlin_set_power(MARLIN_BLUETOOTH, false);
-	/* A bus error refuses every power-up until this is cleared */
-	sprdwcn_bus_set_carddump_status(false);
 }
 EXPORT_SYMBOL_GPL(marlin_cp2_reset);
 
@@ -3385,32 +3390,6 @@ static void set_wifipa_status(int subsys, int val)
 	}
 }
 
-#if defined(CONFIG_WCN_SDIO) && defined(CONFIG_RK_BOARD)
-#define CHIP_START_RETRIES 3
-/*
- * Some boots the SDIO link comes up but the chip does not answer register
- * reads (chip ID read times out with -110), and firmware loading then fails.
- * A power cycle of the chip fixes it, so try that a few times here.
- */
-static void chip_check_alive(void)
-{
-	int i;
-
-	for (i = 1; i <= CHIP_START_RETRIES; i++) {
-		if (marlin_get_wcn_chipid())
-			return;
-		WCN_ERR("chip does not answer, resetting it (try %d of %d)\n",
-			i, CHIP_START_RETRIES);
-		if (sprdwcn_bus_hw_reset() < 0)
-			break;
-	}
-	if (marlin_get_wcn_chipid())
-		WCN_INFO("chip answers after reset\n");
-	else
-		WCN_ERR("chip still does not answer, giving up\n");
-}
-#endif
-
 /*
  * RST_N (LOW)
  * VDDIO -> DVDD12/11 ->CHIP_EN ->DVDD_CORE(inner)
@@ -3444,9 +3423,6 @@ int chip_power_on(int subsys)
 		WCN_ERR("wait SDIO rescan card time out\n");
 		return -1;
 	}
-#if defined(CONFIG_WCN_SDIO) && defined(CONFIG_RK_BOARD)
-	chip_check_alive();
-#endif
 	loopcheck_first_boot_set();
 #ifdef CONFIG_MEM_PD
 	mem_pd_poweroff_deinit();

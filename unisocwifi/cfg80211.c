@@ -24,7 +24,6 @@
  */
 
 #include <linux/string.h>
-#include <linux/inetdevice.h>
 #include "sprdwl.h"
 #include "cfg80211.h"
 #include "cmdevt.h"
@@ -46,20 +45,7 @@
 #include "qos.h"
 #endif
 
-/*
- * Regulatory source. CONFIG_CFG80211_INTERNAL_REGDB was removed in Linux
- * 4.15: cfg80211 now loads regulatory.db itself, so the vendor's seven-entry
- * country table in reg_domain.c (which silently maps every other alpha2,
- * e.g. FR/DE/GB, onto the "00" world domain and never reflects the result
- * back to the wiphy) is neither needed nor correct. Let cfg80211 own the
- * domain and just relay the resulting rules to the firmware.
- */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 15, 0) && !defined(CUSTOM_REGDOMAIN)
-#define SPRDWL_CFG80211_REGDB 1
-#endif
-
-#if !defined(SPRDWL_CFG80211_REGDB) && \
-	(!defined(CONFIG_CFG80211_INTERNAL_REGDB) || defined(CUSTOM_REGDOMAIN))
+#if !defined(CONFIG_CFG80211_INTERNAL_REGDB) || defined(CUSTOM_REGDOMAIN)
 #include "reg_domain.h"
 #endif
 
@@ -581,21 +567,26 @@ static int sprdwl_cfg80211_del_iface(struct wiphy *wiphy,
 				     struct wireless_dev *wdev)
 {
 	struct sprdwl_priv *priv = wiphy_priv(wiphy);
-	struct sprdwl_vif *vif;
+	struct sprdwl_vif *vif = NULL, *tmp_vif = NULL;
 
 	if (sprdwl_intf_is_exit(priv)) {
 		wiphy_err(wiphy, "%s driver removing!\n", __func__);
 		return 0;
 	}
 	spin_lock_bh(&priv->list_lock);
-	list_for_each_entry(vif, &priv->vif_list, vif_node) {
-		if (&vif->wdev == wdev) {
-			list_del(&vif->vif_node);
-			spin_unlock_bh(&priv->list_lock);
-			return sprdwl_del_iface(priv, vif);
-		}
+	list_for_each_entry_safe(vif, tmp_vif, &priv->vif_list, vif_node) {
+		if (&vif->wdev == wdev)
+			break;
 	}
 	spin_unlock_bh(&priv->list_lock);
+
+	if (vif != NULL) {
+		sprdwl_del_iface(priv, vif);
+
+		spin_lock_bh(&priv->list_lock);
+		list_del(&vif->vif_node);
+		spin_unlock_bh(&priv->list_lock);
+	}
 
 	return 0;
 }
@@ -709,14 +700,6 @@ static int sprdwl_add_cipher_key(struct sprdwl_vif *vif, bool pairwise,
 	wl_ndev_log(L_DBG, vif->ndev, "%s %s key_index %d\n", __func__,
 		    pairwise ? "pairwise" : "group", key_index);
 
-	/* IGTK (4-5) protects management frames: not a data cipher */
-	if (key_index > SPRDWL_MAX_KEY_INDEX)
-		return sprdwl_add_key(vif->priv, vif->ctx_id,
-				      vif->key[pairwise][key_index],
-				      vif->key_len[pairwise][key_index],
-				      pairwise, key_index, key_seq,
-				      sprdwl_parse_cipher(cipher), mac_addr);
-
 	if (vif->key_len[pairwise][0] || vif->key_len[pairwise][1] ||
 	    vif->key_len[pairwise][2] || vif->key_len[pairwise][3]) {
 		*cipher_ptr = vif->prwise_crypto = sprdwl_parse_cipher(cipher);
@@ -731,25 +714,37 @@ static int sprdwl_add_cipher_key(struct sprdwl_vif *vif, bool pairwise,
 	return ret;
 }
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 60)
 static int sprdwl_cfg80211_add_key(struct wiphy *wiphy, struct wireless_dev *wdev,
 				   int link_id, u8 key_index,
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
 				   enum nl80211_key_type type,
-#else
-				   bool pairwise,
-#endif
 				   const u8 *mac_addr,
 				   struct key_params *params)
 {
 	struct sprdwl_vif *vif = netdev_priv(wdev->netdev);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
 	bool pairwise = (type == NL80211_KEYTYPE_PAIRWISE);
-#endif
 
-	if (key_index >= SPRDWL_NUM_KEY_SLOTS ||
-	    params->key_len > WLAN_MAX_KEY_LEN)
-		return -EINVAL;
+	vif->key_index[pairwise] = key_index;
+	vif->key_len[pairwise][key_index] = params->key_len;
+	memcpy(vif->key[pairwise][key_index], params->key, params->key_len);
+
+	/* PMK is for Roaming offload */
+	if (params->cipher == WLAN_CIPHER_SUITE_PMK)
+		return sprdwl_set_roam_offload(vif->priv, vif->ctx_id,
+					       SPRDWL_ROAM_OFFLOAD_SET_PMK,
+					       params->key, params->key_len);
+	else
+		return sprdwl_add_cipher_key(vif, pairwise, key_index,
+					     params->cipher, params->seq,
+					     mac_addr);
+}
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
+static int sprdwl_cfg80211_add_key(struct wiphy *wiphy, struct wireless_dev *wdev,
+				   int link_id, u8 key_index, bool pairwise,
+				   const u8 *mac_addr,
+				   struct key_params *params)
+{
+	struct sprdwl_vif *vif = netdev_priv(wdev->netdev);
 
 	vif->key_index[pairwise] = key_index;
 	vif->key_len[pairwise][key_index] = params->key_len;
@@ -773,10 +768,6 @@ static int sprdwl_cfg80211_add_key(struct wiphy *wiphy, struct net_device *ndev,
 {
 	struct sprdwl_vif *vif = netdev_priv(ndev);
 
-	if (key_index >= SPRDWL_NUM_KEY_SLOTS ||
-	    params->key_len > WLAN_MAX_KEY_LEN)
-		return -EINVAL;
-
 	vif->key_index[pairwise] = key_index;
 	vif->key_len[pairwise][key_index] = params->key_len;
 	memcpy(vif->key[pairwise][key_index], params->key, params->key_len);
@@ -799,10 +790,6 @@ static int sprdwl_cfg80211_add_key(struct wiphy *wiphy, struct net_device *ndev,
 {
 	struct sprdwl_vif *vif = netdev_priv(ndev);
 
-	if (key_index >= SPRDWL_NUM_KEY_SLOTS ||
-	    params->key_len > WLAN_MAX_KEY_LEN)
-		return -EINVAL;
-
 	vif->key_index[pairwise] = key_index;
 	vif->key_len[pairwise][key_index] = params->key_len;
 	memcpy(vif->key[pairwise][key_index], params->key, params->key_len);
@@ -819,68 +806,123 @@ static int sprdwl_cfg80211_add_key(struct wiphy *wiphy, struct net_device *ndev,
 }
 #endif
 
-static int sprdwl_del_cipher_key(struct sprdwl_vif *vif, u8 key_index,
-				 bool pairwise, const u8 *mac_addr)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 60)
+static int sprdwl_cfg80211_del_key(struct wiphy *wiphy, struct wireless_dev *wdev,
+				   int link_id, u8 key_index,
+				   enum nl80211_key_type type,
+				   const u8 *mac_addr)
 {
+	struct sprdwl_vif *vif = netdev_priv(wdev->netdev);
+	bool pairwise = (type == NL80211_KEYTYPE_PAIRWISE);
+
 	wl_ndev_log(L_DBG, vif->ndev, "%s key_index=%d, pairwise=%d\n",
 		    __func__, key_index, pairwise);
 
-	if (key_index >= SPRDWL_NUM_KEY_SLOTS) {
-		wl_ndev_log(L_ERR, vif->ndev, "%s key index %d out of bounds!\n",
-			    __func__, key_index);
+	if (key_index > SPRDWL_MAX_KEY_INDEX) {
+		wl_ndev_log(L_ERR, vif->ndev, "%s key index %d out of bounds!\n", __func__,
+			   key_index);
 		return -ENOENT;
 	}
 
-	/* Deleting keys that were never set is normal on disconnect */
 	if (!vif->key_len[pairwise][key_index]) {
-		wl_ndev_log(L_DBG, vif->ndev, "%s key index %d is empty\n",
-			    __func__, key_index);
+		wl_ndev_log(L_ERR, vif->ndev, "%s key index %d is empty!\n", __func__,
+			   key_index);
 		return 0;
 	}
 
 	vif->key_len[pairwise][key_index] = 0;
-	/* Slots 4-5 hold the IGTK; deleting it leaves the data ciphers alone */
-	if (key_index <= SPRDWL_MAX_KEY_INDEX) {
-		vif->prwise_crypto = SPRDWL_CIPHER_NONE;
-		vif->grp_crypto = SPRDWL_CIPHER_NONE;
-	}
+	vif->prwise_crypto = SPRDWL_CIPHER_NONE;
+	vif->grp_crypto = SPRDWL_CIPHER_NONE;
 
 	return sprdwl_del_key(vif->priv, vif->ctx_id, key_index,
 			      pairwise, mac_addr);
 }
-
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
 static int sprdwl_cfg80211_del_key(struct wiphy *wiphy, struct wireless_dev *wdev,
-				   int link_id, u8 key_index,
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
-				   enum nl80211_key_type type,
-#else
-				   bool pairwise,
-#endif
+				   int link_id, u8 key_index, bool pairwise,
 				   const u8 *mac_addr)
 {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
-	bool pairwise = (type == NL80211_KEYTYPE_PAIRWISE);
-#endif
+	struct sprdwl_vif *vif = netdev_priv(wdev->netdev);
 
-	return sprdwl_del_cipher_key(netdev_priv(wdev->netdev), key_index, pairwise,
-				     mac_addr);
+	wl_ndev_log(L_DBG, vif->ndev, "%s key_index=%d, pairwise=%d\n",
+		    __func__, key_index, pairwise);
+
+	if (key_index > SPRDWL_MAX_KEY_INDEX) {
+		wl_ndev_log(L_ERR, vif->ndev, "%s key index %d out of bounds!\n", __func__,
+			   key_index);
+		return -ENOENT;
+	}
+
+	if (!vif->key_len[pairwise][key_index]) {
+		wl_ndev_log(L_ERR, vif->ndev, "%s key index %d is empty!\n", __func__,
+			   key_index);
+		return 0;
+	}
+
+	vif->key_len[pairwise][key_index] = 0;
+	vif->prwise_crypto = SPRDWL_CIPHER_NONE;
+	vif->grp_crypto = SPRDWL_CIPHER_NONE;
+
+	return sprdwl_del_key(vif->priv, vif->ctx_id, key_index,
+			      pairwise, mac_addr);
 }
 #elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
 static int sprdwl_cfg80211_del_key(struct wiphy *wiphy, struct net_device *ndev,
 				   int link_id, u8 key_index, bool pairwise,
 				   const u8 *mac_addr)
 {
-	return sprdwl_del_cipher_key(netdev_priv(ndev), key_index, pairwise,
-				     mac_addr);
+	struct sprdwl_vif *vif = netdev_priv(ndev);
+
+	wl_ndev_log(L_DBG, ndev, "%s key_index=%d, pairwise=%d\n",
+		    __func__, key_index, pairwise);
+
+	if (key_index > SPRDWL_MAX_KEY_INDEX) {
+		wl_ndev_log(L_ERR, ndev, "%s key index %d out of bounds!\n", __func__,
+			   key_index);
+		return -ENOENT;
+	}
+
+	if (!vif->key_len[pairwise][key_index]) {
+		wl_ndev_log(L_ERR, ndev, "%s key index %d is empty!\n", __func__,
+			   key_index);
+		return 0;
+	}
+
+	vif->key_len[pairwise][key_index] = 0;
+	vif->prwise_crypto = SPRDWL_CIPHER_NONE;
+	vif->grp_crypto = SPRDWL_CIPHER_NONE;
+
+	return sprdwl_del_key(vif->priv, vif->ctx_id, key_index,
+			      pairwise, mac_addr);
 }
 #else
 static int sprdwl_cfg80211_del_key(struct wiphy *wiphy, struct net_device *ndev,
 				   u8 key_index, bool pairwise,
 				   const u8 *mac_addr)
 {
-	return sprdwl_del_cipher_key(netdev_priv(ndev), key_index, pairwise,
-				     mac_addr);
+	struct sprdwl_vif *vif = netdev_priv(ndev);
+
+	wl_ndev_log(L_DBG, ndev, "%s key_index=%d, pairwise=%d\n",
+		    __func__, key_index, pairwise);
+
+	if (key_index > SPRDWL_MAX_KEY_INDEX) {
+		wl_ndev_log(L_ERR, ndev, "%s key index %d out of bounds!\n", __func__,
+			   key_index);
+		return -ENOENT;
+	}
+
+	if (!vif->key_len[pairwise][key_index]) {
+		wl_ndev_log(L_ERR, ndev, "%s key index %d is empty!\n", __func__,
+			   key_index);
+		return 0;
+	}
+
+	vif->key_len[pairwise][key_index] = 0;
+	vif->prwise_crypto = SPRDWL_CIPHER_NONE;
+	vif->grp_crypto = SPRDWL_CIPHER_NONE;
+
+	return sprdwl_del_key(vif->priv, vif->ctx_id, key_index,
+			      pairwise, mac_addr);
 }
 #endif
 
@@ -919,42 +961,6 @@ static int sprdwl_cfg80211_set_rekey(struct wiphy *wiphy,
 }
 
 /* SoftAP related stuff */
-
-/*
- * The firmware takes the AP operating channel from the DS Parameter Set
- * element of the beacon passed in WIFI_CMD_START_AP; there is no separate
- * channel command on this path. hostapd and wpa_supplicant only emit that
- * element on 2.4 GHz, so on 5 GHz the firmware never started beaconing.
- * Insert it (after SSID/Supported Rates, where 802.11 orders it) when the
- * head lacks it. @head must have room for 3 more bytes.
- */
-static int sprdwl_beacon_add_ds_params(u8 *head, int head_len, u8 chan)
-{
-	struct ieee80211_mgmt *mgmt = (struct ieee80211_mgmt *)head;
-	u8 *end = head + head_len;
-	u8 *pos = mgmt->u.beacon.variable;
-	u8 *insert;
-
-	if (head_len < offsetof(struct ieee80211_mgmt, u.beacon.variable))
-		return head_len;
-
-	insert = pos;
-	while (pos + 2 <= end && pos + 2 + pos[1] <= end) {
-		if (pos[0] == WLAN_EID_DS_PARAMS)
-			return head_len;
-		if (pos[0] == WLAN_EID_SSID || pos[0] == WLAN_EID_SUPP_RATES)
-			insert = pos + 2 + pos[1];
-		pos += 2 + pos[1];
-	}
-
-	memmove(insert + 3, insert, end - insert);
-	insert[0] = WLAN_EID_DS_PARAMS;
-	insert[1] = 1;
-	insert[2] = chan;
-
-	return head_len + 3;
-}
-
 int sprdwl_change_beacon(struct sprdwl_vif *vif,
 		struct cfg80211_beacon_data *beacon)
 {
@@ -1024,7 +1030,7 @@ static int sprdwl_cfg80211_start_ap(struct wiphy *wiphy,
 		wl_ndev_log(L_ERR, ndev, "%s invalid SSID!\n", __func__);
 		return -EINVAL;
 	}
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
 	memcpy_and_pad(vif->ssid, sizeof(vif->ssid), settings->ssid, settings->ssid_len, 0);
 #else
 	strncpy(vif->ssid, settings->ssid, settings->ssid_len);
@@ -1068,11 +1074,6 @@ static int sprdwl_cfg80211_start_ap(struct wiphy *wiphy,
 		tail_len = beacon->tail_len;
 	}
 
-	if (settings->chandef.chan)
-		head_len = sprdwl_beacon_add_ds_params(head, head_len,
-			is_valid_channel(wiphy, chn) ? chn :
-			settings->chandef.chan->hw_value);
-
 	sprdwl_change_beacon(vif, beacon);
 
 	if (!beacon->head) {
@@ -1104,7 +1105,7 @@ static int sprdwl_cfg80211_start_ap(struct wiphy *wiphy,
 	*(data + index) = (u8)(settings->ssid_len + 1);
 	index += 1;
 	/* copy ssid */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
 	memcpy(data + index, settings->ssid, settings->ssid_len);
 #else
 	strncpy(data + index, settings->ssid, settings->ssid_len);
@@ -1303,48 +1304,8 @@ sprdwl_cfg80211_change_station(struct wiphy *wiphy,
 }
 #endif
 
+
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
-static bool sprdwl_vif_is_ap(struct sprdwl_vif *vif)
-{
-	return vif->mode == SPRDWL_MODE_AP || vif->mode == SPRDWL_MODE_P2P_GO;
-}
-
-/*
- * WIFI_CMD_GET_STATION has no peer address and reports the link of a
- * station interface only; in AP mode it returns signal 0 and no rate
- * for whatever MAC is asked. Associated stations are known from the
- * firmware's LUT events (sprdwl_event_sta_lut), so answer AP-mode
- * queries from that table instead.
- */
-static struct sprdwl_peer_entry *sprdwl_ap_peer(struct sprdwl_vif *vif,
-						const u8 *mac, int idx)
-{
-	struct sprdwl_intf *intf = (struct sprdwl_intf *)vif->priv->hw_priv;
-	struct sprdwl_peer_entry *peer;
-	int i;
-
-	for (i = 0; i < MAX_LUT_NUM; i++) {
-		peer = &intf->peer_entry[i];
-		if (peer->ctx_id != vif->ctx_id ||
-		    !is_valid_ether_addr(peer->tx.da) ||
-		    ether_addr_equal(peer->tx.da, vif->ndev->dev_addr))
-			continue;
-		if (mac ? ether_addr_equal(peer->tx.da, mac) : idx-- == 0)
-			return peer;
-	}
-	return NULL;
-}
-
-static void sprdwl_ap_fill_sinfo(struct sprdwl_peer_entry *peer,
-				 struct station_info *sinfo)
-{
-	if (peer->assoc_time) {
-		sinfo->connected_time = ktime_get_boottime_seconds() -
-					peer->assoc_time;
-		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_CONNECTED_TIME);
-	}
-}
-
 static int sprdwl_cfg80211_get_station(struct wiphy *wiphy,
 					   struct wireless_dev *wdev, const u8 *mac,
 					   struct station_info *sinfo)
@@ -1354,19 +1315,10 @@ static int sprdwl_cfg80211_get_station(struct wiphy *wiphy,
 	struct sprdwl_rate_info *rate;
 	int ret;
 
-	if (sprdwl_vif_is_ap(vif)) {
-		struct sprdwl_peer_entry *peer = sprdwl_ap_peer(vif, mac, 0);
-
-		if (!peer)
-			return -ENOENT;
-		sprdwl_ap_fill_sinfo(peer, sinfo);
-		return 0;
-	}
-
-	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BYTES64) |
-			 BIT_ULL(NL80211_STA_INFO_TX_PACKETS) |
-			 BIT_ULL(NL80211_STA_INFO_RX_BYTES64) |
-			 BIT_ULL(NL80211_STA_INFO_RX_PACKETS);
+	sinfo->filled |= BIT(NL80211_STA_INFO_TX_BYTES) |
+			 BIT(NL80211_STA_INFO_TX_PACKETS) |
+			 BIT(NL80211_STA_INFO_RX_BYTES) |
+			 BIT(NL80211_STA_INFO_RX_PACKETS);
 	sinfo->tx_bytes = wdev->netdev->stats.tx_bytes;
 	sinfo->tx_packets = wdev->netdev->stats.tx_packets;
 	sinfo->rx_bytes = wdev->netdev->stats.rx_bytes;
@@ -1425,29 +1377,6 @@ out:
 	return ret;
 }
 
-static int sprdwl_cfg80211_dump_station(struct wiphy *wiphy,
-					struct wireless_dev *wdev, int idx,
-					u8 *mac, struct station_info *sinfo)
-{
-	struct sprdwl_vif *vif = netdev_priv(wdev->netdev);
-	struct sprdwl_peer_entry *peer;
-
-	if (!sprdwl_vif_is_ap(vif)) {
-		/* station mode: the one peer is the AP we are associated to */
-		if (idx != 0 || vif->sm_state != SPRDWL_CONNECTED)
-			return -ENOENT;
-		ether_addr_copy(mac, vif->bssid);
-		return sprdwl_cfg80211_get_station(wiphy, wdev, mac, sinfo);
-	}
-
-	peer = sprdwl_ap_peer(vif, NULL, idx);
-	if (!peer)
-		return -ENOENT;
-	ether_addr_copy(mac, peer->tx.da);
-	sprdwl_ap_fill_sinfo(peer, sinfo);
-	return 0;
-}
-
 #else
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 4, 83)
 static int sprdwl_cfg80211_get_station(struct wiphy *wiphy,
@@ -1459,10 +1388,10 @@ static int sprdwl_cfg80211_get_station(struct wiphy *wiphy,
 	struct sprdwl_rate_info *rate;
 	int ret;
 
-	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BYTES64) |
-			 BIT_ULL(NL80211_STA_INFO_TX_PACKETS) |
-			 BIT_ULL(NL80211_STA_INFO_RX_BYTES64) |
-			 BIT_ULL(NL80211_STA_INFO_RX_PACKETS);
+	sinfo->filled |= BIT(NL80211_STA_INFO_TX_BYTES) |
+			 BIT(NL80211_STA_INFO_TX_PACKETS) |
+			 BIT(NL80211_STA_INFO_RX_BYTES) |
+			 BIT(NL80211_STA_INFO_RX_PACKETS);
 	sinfo->tx_bytes = ndev->stats.tx_bytes;
 	sinfo->tx_packets = ndev->stats.tx_packets;
 	sinfo->rx_bytes = ndev->stats.rx_bytes;
@@ -1877,20 +1806,10 @@ static int sprdwl_cfg80211_scan(struct wiphy *wiphy,
 	}
 #endif
 
-	/* set WPS ie */
-	if (request->ie_len > 0) {
-		if (request->ie_len > 255) {
-			wl_ndev_log(L_ERR, vif->ndev, "%s invalid len: %zu\n", __func__,
-				   request->ie_len);
-			ret = -EOPNOTSUPP;
-			goto err;
-		}
-
-		ret = sprdwl_set_ie(priv, vif->ctx_id, SPRDWL_IE_PROBE_REQ,
-				    request->ie, request->ie_len);
-		if (ret)
-			goto err;
-	}
+	/*
+	 * Extra probe request IEs are not passed to the CP: SET_IE
+	 * PROBE_REQ makes the firmware assert (cmd_tx_rom.c:3212).
+	 */
 
 	for (i = 0; i < request->n_channels; i++) {
 		switch (request->channels[i]->hw_value) {
@@ -1902,7 +1821,7 @@ static int sprdwl_cfg80211_scan(struct wiphy *wiphy,
 			break;
 
 		default:
-			if (n_5g_chn > ARRAY_SIZE(chns_5g))
+			if (n_5g_chn >= ARRAY_SIZE(chns_5g))
 				break;
 			chns_5g[n_5g_chn] = request->channels[i]->hw_value;
 			n_5g_chn++;
@@ -1951,7 +1870,7 @@ static int sprdwl_cfg80211_scan(struct wiphy *wiphy,
 			if (!ssids[i].ssid_len)
 				continue;
 			scan_ssids->len = ssids[i].ssid_len;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
 			memcpy(scan_ssids->ssid, ssids[i].ssid, ssids[i].ssid_len);
 #else
 			strncpy(scan_ssids->ssid, ssids[i].ssid,
@@ -2267,14 +2186,41 @@ static int sprdwl_cfg80211_connect(struct wiphy *wiphy, struct net_device *ndev,
 		sprdwl_cfg80211_disconnect(wiphy, ndev, 3);
 	}
 
-	/* Set wps ie */
+	/* Send only the RSN/WPA IEs as ASSOC_REQ IEs: a full SET_IE fails
+	 * before CONNECT, and the firmware builds the rest from con.*.
+	 */
 	if (sme->ie_len > 0) {
-		wl_ndev_log(L_DBG, ndev, "set assoc req ie, len %zx\n", sme->ie_len);
-		ret = sprdwl_set_ie(vif->priv, vif->ctx_id, SPRDWL_IE_ASSOC_REQ,
-				    sme->ie, sme->ie_len);
-		if (ret)
-			goto err;
+		u8 assoc_ie[128];
+		size_t ie_off = 0, assoc_len = 0;
+		const u8 *sme_ies = sme->ie;
+
+		while (ie_off + 2 <= sme->ie_len) {
+			u8 id = sme_ies[ie_off], l = sme_ies[ie_off + 1];
+
+			if (ie_off + 2 + l > sme->ie_len)
+				break;
+			if ((id == WLAN_EID_RSN ||
+			     (id == WLAN_EID_VENDOR_SPECIFIC && l >= 4 &&
+			      sme_ies[ie_off + 2] == 0x00 && sme_ies[ie_off + 3] == 0x50 &&
+			      sme_ies[ie_off + 4] == 0xf2 && sme_ies[ie_off + 5] == 0x01)) &&
+			    assoc_len + 2 + l <= sizeof(assoc_ie)) {
+				memcpy(assoc_ie + assoc_len, sme_ies + ie_off, 2 + l);
+				assoc_len += 2 + l;
+			}
+			ie_off += 2 + l;
+		}
+		wl_ndev_log(L_DBG, ndev, "set assoc req ie, len %zx of %zx\n",
+			    assoc_len, sme->ie_len);
+		if (assoc_len) {
+			ret = sprdwl_set_ie(vif->priv, vif->ctx_id,
+					    SPRDWL_IE_ASSOC_REQ, assoc_ie, assoc_len);
+			if (ret)
+				wl_ndev_log(L_ERR, ndev, "set assoc req ie failed: %d\n",
+					    ret);
+		}
 	}
+	/* ret may still hold -EPERM from the function entry */
+	ret = 0;
 
 	wl_ndev_log(L_DBG, ndev, "wpa versions %#x\n", sme->crypto.wpa_versions);
 	con.wpa_versions = sme->crypto.wpa_versions;
@@ -2329,7 +2275,7 @@ static int sprdwl_cfg80211_connect(struct wiphy *wiphy, struct net_device *ndev,
 		u32 cipher = sme->crypto.cipher_group;
 
 		if (!sme->key || sme->key_len > WLAN_MAX_KEY_LEN ||
-		    sme->key_idx > SPRDWL_MAX_KEY_INDEX) {
+		    sme->key_idx >= ARRAY_SIZE(vif->key[SPRDWL_GROUP])) {
 			wl_ndev_log(L_ERR, ndev,
 				    "%s invalid key index %d or length %d\n",
 				    __func__, sme->key_idx, sme->key_len);
@@ -2408,7 +2354,27 @@ static int sprdwl_cfg80211_connect(struct wiphy *wiphy, struct net_device *ndev,
 		memcpy(con.bssid, sme->bssid_hint, sizeof(con.bssid));
 #endif
 	} else {
+		struct cfg80211_bss *bss;
+
 		wl_ndev_log(L_DBG, ndev, "No BSSID specified!\n");
+		/* Fall back to the cfg80211 BSS cache, e.g. after a userspace scan */
+		bss = cfg80211_get_bss(wiphy, NULL, NULL, sme->ssid,
+				       sme->ssid_len, IEEE80211_BSS_TYPE_ESS,
+				       IEEE80211_PRIVACY_ANY);
+		if (bss) {
+			memcpy(con.bssid, bss->bssid, sizeof(con.bssid));
+			if (bss->channel)
+				con.channel =
+					ieee80211_frequency_to_channel(bss->channel->center_freq);
+			wl_ndev_log(L_DBG, ndev, "BSSID %pM channel %u from BSS cache\n",
+				    con.bssid, con.channel);
+			cfg80211_put_bss(wiphy, bss);
+		}
+	}
+	if (!is_valid_ether_addr(con.bssid)) {
+		wl_ndev_log(L_ERR, ndev, "%s: no BSSID available\n", __func__);
+		ret = -EINVAL;
+		goto err;
 	}
 
 	/* Special process for WEP(WEP key must be set before essid) */
@@ -2709,20 +2675,17 @@ void sprdwl_report_scan_result(struct sprdwl_vif *vif, u16 chan, s16 rssi,
 }
 
 /*
- * The firmware filters broadcast ARP itself (ARP offload) and only passes
- * requests for the address given in WIFI_CMD_NOTIFY_IP_ACQUIRED, which it
- * forgets on every (re)association. The inetaddr notifier sends it only
- * when an address is added in station mode, so an address configured
- * before the association (static address, or one DHCP keeps across a
- * reconnect, AP restart, roam or resume) never reached the firmware and
- * peers could not resolve the board until it sent traffic itself. Send
- * the current IPv4 address again after each successful (re)association.
+ * Marlin3E CP2 clears the address supplied by WIFI_CMD_NOTIFY_IP_ACQUIRED
+ * on every association and drops incoming broadcast frames until it is
+ * notified again. A static address normally produces only one NETDEV_UP
+ * event, so queue the address again after each successful association or
+ * roam. Keep the firmware command off the RX workqueue.
  */
 static void sprdwl_renotify_ipv4(struct sprdwl_vif *vif)
 {
-	const struct in_ifaddr *ifa;
-	struct in_device *in_dev;
 	struct sprdwl_work *work;
+	struct in_ifaddr *ifa;
+	struct in_device *in_dev;
 	__be32 addr = 0;
 
 	rcu_read_lock();
@@ -2737,11 +2700,15 @@ static void sprdwl_renotify_ipv4(struct sprdwl_vif *vif)
 	if (!addr)
 		return;
 
-	work = sprdwl_alloc_work(sizeof(addr));
-	if (!work)
+	work = sprdwl_alloc_work(SPRDWL_IPV4_ADDR_LEN);
+	if (!work) {
+		wl_ndev_log(L_ERR, vif->ndev,
+			    "%s failed to allocate IP notification work\n",
+			    __func__);
 		return;
+	}
 	work->vif = vif;
-	work->id = SPRDWL_WORK_NOTIFY_IPV4;
+	work->id = SPRDWL_WORK_NOTIFY_IP;
 	memcpy(work->data, &addr, sizeof(addr));
 	sprdwl_queue_work(vif->priv, work);
 }
@@ -3184,13 +3151,13 @@ void sprdwl_cfg80211_dump_frame_prot_info(int send, int freq,
 }
 
 /* P2P related stuff */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
 static int sprdwl_cfg80211_remain_on_channel(struct wiphy *wiphy,
 					     struct wireless_dev *wdev,
 					     struct ieee80211_channel *chan,
 					     unsigned int duration,
 					     u64 cookie, const u8 *rx_addr)
-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
 static int sprdwl_cfg80211_remain_on_channel(struct wiphy *wiphy,
 					     struct wireless_dev *wdev,
 					     struct ieee80211_channel *chan,
@@ -3204,18 +3171,18 @@ static int sprdwl_cfg80211_remain_on_channel(struct wiphy *wiphy,
 					     u64 *cookie)
 #endif
 {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
 	(void)rx_addr; /* unused in this driver */
 #endif
 	struct sprdwl_vif *vif = container_of(wdev, struct sprdwl_vif, wdev);
 	enum nl80211_channel_type channel_type = 0;
-#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 3, 0)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 1, 0)
 	static u64 remain_index;
 #endif
 	u64 ck;
 	int ret;
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
 	/* cookie is pre-assigned by cfg80211 before the op is called */
 	ck = cookie;
 #else
@@ -3247,7 +3214,7 @@ static int sprdwl_cfg80211_cancel_remain_on_channel(struct wiphy *wiphy,
 	return sprdwl_cancel_remain_chan(vif->priv, vif->ctx_id, cookie);
 }
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
 static int sprdwl_cfg80211_mgmt_tx(struct wiphy *wiphy,
 				   struct wireless_dev *wdev,
 				   struct cfg80211_mgmt_tx_params *params,
@@ -3273,13 +3240,13 @@ static int sprdwl_cfg80211_mgmt_tx(struct wiphy *wiphy,
 	unsigned int wait = params->wait;
 	bool dont_wait_for_ack = params->dont_wait_for_ack;
 #endif
-#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 3, 0)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 1, 0)
 	static u64 mgmt_index;
 #endif
 	u64 ck;
 	int ret = 0;
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
 	/* cookie is pre-assigned by cfg80211 before the op is called */
 	ck = cookie;
 #else
@@ -3701,7 +3668,7 @@ static int sprdwl_cfg80211_set_mac_acl(struct wiphy *wiphy,
 	unsigned char *mac_addr = NULL;
 
 	if (!acl || !acl->n_acl_entries) {
-		wl_ndev_log(L_DBG, ndev, "%s no ACL data\n", __func__);
+		wl_ndev_log(L_ERR, ndev, "%s no ACL data\n", __func__);
 		return 0;
 	}
 
@@ -3858,9 +3825,6 @@ static struct cfg80211_ops sprdwl_cfg80211_ops = {
 	.del_station = sprdwl_cfg80211_del_station,
 	.change_station = sprdwl_cfg80211_change_station,
 	.get_station = sprdwl_cfg80211_get_station,
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
-	.dump_station = sprdwl_cfg80211_dump_station,
-#endif
 	.libertas_set_mesh_channel = sprdwl_cfg80211_set_channel,
 	.scan = sprdwl_cfg80211_scan,
 	.connect = sprdwl_cfg80211_connect,
@@ -3949,39 +3913,12 @@ static void sprdwl_save_ch_info(struct sprdwl_priv *priv, u32 band, u32 flags, i
 
 }
 
-/*
- * The firmware's WIFI_CMD_SET_REGDOM payload is an array of
- * struct unisoc_reg_rule (freq_range, power_rule, flags, dfs_cac_ms).
- * Since Linux 4.18 struct ieee80211_reg_rule also carries wmm_rule (and,
- * later, psd), so memcpy()ing the kernel struct both over-sizes the payload
- * and lands WMM parameters where the firmware reads flags/dfs_cac_ms. Copy
- * the four fields explicitly, and mask flags to the bits that existed when
- * this firmware ABI was defined (NL80211_RRF_NO_160MHZ is bit 16).
- */
-#define SPRDWL_FW_REG_RULE_FLAGS	GENMASK(16, 0)
-
-static void sprdwl_fill_reg_rule(struct sprdwl_ieee80211_regdomain *rd, u32 i,
-				 const struct ieee80211_reg_rule *reg_rule)
-{
-	rd->reg_rules[i].freq_range = reg_rule->freq_range;
-	rd->reg_rules[i].power_rule = reg_rule->power_rule;
-	rd->reg_rules[i].flags = reg_rule->flags & SPRDWL_FW_REG_RULE_FLAGS;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 15, 0)
-	rd->reg_rules[i].dfs_cac_ms = reg_rule->dfs_cac_ms;
-#else
-	rd->reg_rules[i].dfs_cac_ms = 0;
-#endif
-}
-
-#if defined(SPRDWL_CFG80211_REGDB) || \
-	(defined(CONFIG_CFG80211_INTERNAL_REGDB) && !defined(CUSTOM_REGDOMAIN))
+#if defined(CONFIG_CFG80211_INTERNAL_REGDB) && !defined(CUSTOM_REGDOMAIN)
 static void sprdwl_reg_notify(struct wiphy *wiphy,
 			      struct regulatory_request *request)
 {
 	struct sprdwl_priv *priv = wiphy_priv(wiphy);
-#ifdef STA_SOFTAP_SCC_MODE
 	struct sprdwl_intf *intf = (struct sprdwl_intf *)priv->hw_priv;
-#endif
 	struct ieee80211_supported_band *sband;
 	struct ieee80211_channel *chan;
 	const struct ieee80211_freq_range *freq_range;
@@ -4014,15 +3951,25 @@ static void sprdwl_reg_notify(struct wiphy *wiphy,
 		for (channel = 0; channel < sband->n_channels; channel++) {
 			chan = &sband->channels[channel];
 
-			reg_rule =
-			    freq_reg_info(wiphy, MHZ_TO_KHZ(chan->center_freq));
-			if (IS_ERR(reg_rule))
-				continue;
+			/*
+			 * freq_reg_info() walks wiphy->regd, which is RCU
+			 * protected, and the returned rule points into that
+			 * regdomain. The regulatory core no longer holds the
+			 * RTNL when calling the notifier, so the lookup and
+			 * every use of the returned rule must stay inside an
+			 * RCU read-side critical section.
+			 */
+			scoped_guard(rcu) {
+				reg_rule = freq_reg_info(wiphy,
+						MHZ_TO_KHZ(chan->center_freq));
+				if (IS_ERR(reg_rule))
+					continue;
 
-			freq_range = &reg_rule->freq_range;
-			if (last_start_freq != freq_range->start_freq_khz) {
-				last_start_freq = freq_range->start_freq_khz;
-				n_rules++;
+				freq_range = &reg_rule->freq_range;
+				if (last_start_freq != freq_range->start_freq_khz) {
+					last_start_freq = freq_range->start_freq_khz;
+					n_rules++;
+				}
 			}
 
 			sprdwl_save_ch_info(priv, band, chan->flags,
@@ -4030,7 +3977,8 @@ static void sprdwl_reg_notify(struct wiphy *wiphy,
 		}
 	}
 
-	rd_size = sizeof(*rd) + n_rules * sizeof(rd->reg_rules[0]);
+	rd_size = sizeof(struct sprdwl_ieee80211_regdomain) +
+	    n_rules * sizeof(struct ieee80211_reg_rule);
 
 	rd = kzalloc(rd_size, GFP_KERNEL);
 	if (!rd) {
@@ -4062,25 +4010,29 @@ static void sprdwl_reg_notify(struct wiphy *wiphy,
 			if (intf->sta_home_channel && chan->flags & IEEE80211_CHAN_RADAR)
 				intf->sta_home_channel = 0;
 #endif
-			reg_rule =
-			    freq_reg_info(wiphy, MHZ_TO_KHZ(chan->center_freq));
-			if (IS_ERR(reg_rule))
-				continue;
+			/* see the comment on the first lookup above */
+			scoped_guard(rcu) {
+				reg_rule = freq_reg_info(wiphy,
+						MHZ_TO_KHZ(chan->center_freq));
+				if (IS_ERR(reg_rule))
+					continue;
 
-			freq_range = &reg_rule->freq_range;
-			if (last_start_freq != freq_range->start_freq_khz &&
-			    i < n_rules) {
-				last_start_freq = freq_range->start_freq_khz;
+				freq_range = &reg_rule->freq_range;
+				if (last_start_freq != freq_range->start_freq_khz &&
+				    i < n_rules) {
+					last_start_freq = freq_range->start_freq_khz;
 
-				sprdwl_fill_reg_rule(rd, i, reg_rule);
-				i++;
+					memcpy(&rd->reg_rules[i], reg_rule,
+					       sizeof(struct ieee80211_reg_rule));
+					i++;
 
-				wl_info(
-					  "%d KHz - %d KHz @ %d KHz flags %#x, chan->flags:%x\n",
-					  freq_range->start_freq_khz,
-					  freq_range->end_freq_khz,
-					  freq_range->max_bandwidth_khz,
-					  reg_rule->flags, chan->flags);
+					wl_info(
+						  "%d KHz - %d KHz @ %d KHz flags %#x, chan->flags:%x\n",
+						  freq_range->start_freq_khz,
+						  freq_range->end_freq_khz,
+						  freq_range->max_bandwidth_khz,
+						  reg_rule->flags, chan->flags);
+				}
 			}
 		}
 	}
@@ -4171,7 +4123,12 @@ static void sprdwl_reg_notify(struct wiphy *wiphy,
 		}
 	}
 
-	rd_size = sizeof(*rd) + n_rules * sizeof(rd->reg_rules[0]);
+	rd_size = sizeof(struct sprdwl_ieee80211_regdomain) +
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 15, 0))
+	    n_rules * sizeof(struct ieee80211_reg_rule);
+#else
+	    n_rules * sizeof(struct unisoc_reg_rule);
+#endif
 
 	rd = kzalloc(rd_size, GFP_KERNEL);
 	if (!rd) {
@@ -4214,7 +4171,11 @@ static void sprdwl_reg_notify(struct wiphy *wiphy,
 			    i < n_rules) {
 				last_start_freq = freq_range->start_freq_khz;
 
-				sprdwl_fill_reg_rule(rd, i, reg_rule);
+				memcpy(&rd->reg_rules[i], reg_rule,
+				       sizeof(struct ieee80211_reg_rule));
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(3, 15, 0))
+				rd->reg_rules[i].dfs_cac_ms = 0;
+#endif
 				i++;
 
 				wiphy_dbg(wiphy,
@@ -4276,8 +4237,7 @@ void sprdwl_setup_wiphy(struct wiphy *wiphy, struct sprdwl_priv *priv)
 	struct wiphy_sec2_t *sec2 = NULL;
 	struct ieee80211_sta_vht_cap *vht_info = NULL;
 	struct ieee80211_sta_ht_cap *ht_info = NULL;
-#if !defined(SPRDWL_CFG80211_REGDB) && \
-	(!defined(CONFIG_CFG80211_INTERNAL_REGDB) || defined(CUSTOM_REGDOMAIN))
+#if !defined (CONFIG_CFG80211_INTERNAL_REGDB) || defined(CUSTOM_REGDOMAIN)
 	const struct ieee80211_regdomain *pRegdom;
 	char alpha2[2];
 #endif
@@ -4428,8 +4388,7 @@ void sprdwl_setup_wiphy(struct wiphy *wiphy, struct sprdwl_priv *priv)
 		wl_info("\tIEEE802.11d supported\n");
 		wiphy->reg_notifier = sprdwl_reg_notify;
 
-#if !defined(SPRDWL_CFG80211_REGDB) && \
-	(!defined(CONFIG_CFG80211_INTERNAL_REGDB) || defined(CUSTOM_REGDOMAIN))
+#if !defined (CONFIG_CFG80211_INTERNAL_REGDB) || defined(CUSTOM_REGDOMAIN)
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 14, 0))
 		wiphy->regulatory_flags |= REGULATORY_CUSTOM_REG;
 #else

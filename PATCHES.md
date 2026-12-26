@@ -77,3 +77,11 @@ status code:1`，wpa_supplicant 报 ASSOC-REJECT status_code=1。
 disable_vht/disable_ht40。disable_ht=1 时能 Associated，但收不到
 EAPOL 握手、本地断开重连。结论：当前固件/驱动组合 5G 数据通路
 未通，先用 2.4G 或有线；5G 待固件/ini 校准层面解决。
+
+2026-12-26 5G 解决：换用 ophub unifreq/linux-6.18.y
+`drivers/net/wireless/uwe5622` 源码（与 armbian/uwe5622 有差异，
+固件路径 `/lib/firmware/uwe5621ds/`），仅把 cfg80211 兼容阈值
+`KERNEL_VERSION(6,18,0)` 改为 `(7,1,0)` 以适配飞牛 trim 内核的
+cfg80211 API，`CFG_AML_WIFI_DEVICE_UWE5621=y` 编译替换后冷启动，
+5G 连接成功（VHT80，NSS2，tx 351 MBit/s，信号 -38dBm）。
+本仓库源码已同步为 ophub 版 + 该兼容改动。

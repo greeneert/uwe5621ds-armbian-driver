@@ -129,7 +129,7 @@ static void sdiohal_cp_allow_sleep(enum slp_subsys subsys)
 {
 #ifdef CONFIG_WCN_SLP
 #ifdef CONFIG_CPLOG_DEBUG
-	sdiohal_debug("%s entry\n", __func__);
+	sdiohal_info("%s entry\n", __func__);
 #endif
 	slp_mgr_drv_sleep(subsys, true);
 #endif
@@ -139,7 +139,7 @@ static void sdiohal_cp_sleep_wakeup(enum slp_subsys subsys)
 {
 #ifdef CONFIG_WCN_SLP
 #ifdef CONFIG_CPLOG_DEBUG
-	sdiohal_debug("%s entry\n", __func__);
+	sdiohal_info("%s entry\n", __func__);
 #endif
 	slp_mgr_drv_sleep(subsys, false);
 	slp_mgr_wakeup(subsys);
@@ -172,7 +172,6 @@ static struct sprdwcn_bus_ops sdiohal_bus_ops = {
 	.register_rescan_cb = sdio_register_rescan_cb,
 	.rescan = sdio_rescan,
 	.remove_card = sdio_remove_card,
-	.hw_reset = sdiohal_hw_reset_card,
 	.get_tx_mode = sdiohal_get_tx_mode,
 	.get_rx_mode = sdiohal_get_rx_mode,
 	.get_irq_type = sdiohal_get_irq_type,

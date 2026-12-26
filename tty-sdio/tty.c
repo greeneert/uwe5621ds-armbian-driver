@@ -26,9 +26,9 @@
 #include <linux/semaphore.h>
 #include <linux/vmalloc.h>
 #include <linux/atomic.h>
-#include <linux/of.h>
 #ifdef CONFIG_OF
 #include <linux/of_device.h>
+#include <linux/of.h>
 #endif
 #include <linux/compat.h>
 #include <linux/tty_flip.h>
@@ -43,7 +43,6 @@
 #include "rfkill.h"
 #include "dump.h"
 #include "woble.h"
-#include "bt_init.h"
 #include "alignment/sitm.h"
 
 static unsigned int log_level = MTTY_LOG_LEVEL_NONE;
@@ -280,13 +279,7 @@ static int mtty_rx_cb(int chn, struct mbuf_t *head, struct mbuf_t *tail, int num
 	woble_data_recv((unsigned char *)head->buf + BT_SDIO_HEAD_LEN, block_size);
 
 	if (atomic_read(&mtty_dev->state) == MTTY_STATE_CLOSE) {
-		/*
-		 * Expected while the in-kernel vendor init talks to the
-		 * controller before userspace opens the tty: the events
-		 * were consumed by woble_data_recv() above.
-		 */
-		pr_debug("%s mtty bt is closed, %d bytes dropped\n", __func__,
-			block_size);
+		pr_err("%s mtty bt is closed abnormally\n", __func__);
 		sprdwcn_bus_push_list(chn, head, tail, num);
 		return -1;
 	}
@@ -462,7 +455,6 @@ static int mtty_write(struct tty_struct *tty,
 		kfree(tx_head->buf);
 		tx_head->buf = NULL;
 		sprdwcn_bus_list_free(BT_TX_CHANNEL, tx_head, tx_tail, num);
-		up(&sem_id);
 		return -EBUSY;
 	}
 
@@ -646,36 +638,35 @@ struct mchn_ops_t bt_tx_ops = {
 #endif
 };
 
-static void mtty_bt_restart(struct work_struct *work)
-{
-	/* HCI Hardware Error event: the host stack resets the controller */
-	static const unsigned char hw_error[] = {0x04, 0x10, 0x01, 0x00};
-	int ret;
-
-	ret = rfkill_bluetooth_restart();
-	if (ret <= 0) {
-		if (ret)
-			pr_err("%s: Bluetooth restart failed: %d\n", __func__, ret);
-		return;
-	}
-	pr_info("%s: Bluetooth restarted\n", __func__);
-	if (mtty_dev && atomic_read(&mtty_dev->state) == MTTY_STATE_OPEN &&
-	    tty_insert_flip_string(mtty_dev->port, hw_error, sizeof(hw_error)))
-		tty_flip_buffer_push(mtty_dev->port);
-}
-
-static DECLARE_WORK(mtty_bt_restart_work, mtty_bt_restart);
-
 static int bluetooth_reset(struct notifier_block *this, unsigned long ev, void *ptr)
 {
-	if (ev == MARLIN_CP2_STS_ASSERTED) {
+#define RESET_BUFSIZE 5
+	int ret = 0;
+	int block_size = RESET_BUFSIZE;
+	unsigned char reset_buf[RESET_BUFSIZE] = {0x04, 0xff, 0x02, 0x57, 0xa5};
+
+	if (!ev) {
 		pr_info("%s:reset callback coming\n", __func__);
-		/* the firmware restarts: PSKEY/RF must be sent again */
-		sprd_bt_init_invalidate();
-	} else if (ev == MARLIN_CP2_STS_READY) {
-		schedule_work(&mtty_bt_restart_work);
+		if (mtty_dev != NULL) {
+			if (!work_pending(&mtty_dev->bt_rx_work)) {
+				pr_info("%s tty_insert_flip_string", __func__);
+				while (ret < block_size) {
+					pr_info("%s before tty_insert_flip_string ret: %d, len: %d\n",
+							__func__, ret, RESET_BUFSIZE);
+					ret = tty_insert_flip_string(mtty_dev->port,
+							(unsigned char *)reset_buf,
+							RESET_BUFSIZE);   // -BT_SDIO_HEAD_LEN
+					pr_info("%s ret: %d, len: %d\n", __func__, ret, RESET_BUFSIZE);
+					if (ret)
+						tty_flip_buffer_push(mtty_dev->port);
+					block_size = block_size - ret;
+					ret = 0;
+				}
+			}
+		}
+		ret = NOTIFY_DONE;
 	}
-	return NOTIFY_DONE;
+	return ret;
 }
 
 static struct notifier_block bluetooth_reset_block = {
@@ -746,6 +737,7 @@ static int  mtty_probe(struct platform_device *pdev)
 	}
 //#endif
 
+	rfkill_bluetooth_init(pdev);
 	bluesleep_init();
 	woble_init();
 
@@ -754,13 +746,6 @@ static int  mtty_probe(struct platform_device *pdev)
 	sprdwcn_bus_chn_init(&bt_rx_ops);
 	sprdwcn_bus_chn_init(&bt_tx_ops);
 	sema_init(&sem_id, BT_TX_POOL_SIZE - 1);
-
-	/*
-	 * Last: unblocking the switch powers the core and runs the vendor
-	 * init over the channels and semaphore set up above, and userspace
-	 * (systemd-rfkill) may unblock as soon as the rfkill device appears.
-	 */
-	rfkill_bluetooth_init(pdev);
 
 	return 0;
 }
@@ -815,7 +800,6 @@ int marlin_sdio_write(const unsigned char *buf, int count)
 		kfree(tx_head->buf);
 		tx_head->buf = NULL;
 		sprdwcn_bus_list_free(BT_TX_CHANNEL, tx_head, tx_tail, num);
-		up(&sem_id);
 		return -EBUSY;
 	}
 
@@ -846,10 +830,6 @@ static int mtty_remove(struct platform_device *pdev)
 {
 	struct mtty_device *mtty = platform_get_drvdata(pdev);
 
-	marlin_reset_callback_unregister(MARLIN_BLUETOOTH, &bluetooth_reset_block);
-	cancel_work_sync(&mtty_bt_restart_work);
-	/* Unregister first: its set_block callback must not run during teardown */
-	rfkill_bluetooth_remove(pdev);
 	mtty_tty_driver_exit(mtty);
 	sprdwcn_bus_chn_deinit(&bt_rx_ops);
 	sprdwcn_bus_chn_deinit(&bt_tx_ops);
@@ -890,56 +870,23 @@ static struct platform_driver mtty_driver = {
 
 #ifdef OTT_UWE
 static struct platform_device *mtty_pdev;
-
-static bool mtty_has_dt_node(void)
-{
-	struct device_node *np;
-	bool found = false;
-
-	for_each_compatible_node(np, NULL, "sprd,mtty") {
-		if (of_device_is_available(np)) {
-			found = true;
-			of_node_put(np);
-			break;
-		}
-	}
-	return found;
-}
-
 static int __init mtty_pdev_init(void)
 {
 	int ret;
-
 	ret = platform_driver_register(&mtty_driver);
-	if (ret)
-		return ret;
-
-	/*
-	 * A "sprd,mtty" device-tree node already gives the driver its
-	 * device. Adding a second one would register ttyBT twice.
-	 */
-	if (mtty_has_dt_node())
-		return 0;
-
-	mtty_pdev = platform_device_alloc("mtty", -1);
-	if (!mtty_pdev) {
-		pr_err("allocate platform device unisoc mtty failed\n");
-		return 0;
-	}
-	if (platform_device_add(mtty_pdev) != 0) {
-		pr_err("register platform device unisoc mtty failed\n");
-		platform_device_put(mtty_pdev);
-		mtty_pdev = NULL;
+	if (!ret) {
+		mtty_pdev = platform_device_alloc("mtty", -1);
+		if (platform_device_add(mtty_pdev) != 0)
+			pr_err("register platform device unisoc mtty failed\n");
 	}
 
-	return 0;
+	return ret;
 }
 
 static void __exit mtty_pdev_exit(void)
 {
-	if (mtty_pdev)
-		platform_device_unregister(mtty_pdev);
 	platform_driver_unregister(&mtty_driver);
+	platform_device_del(mtty_pdev);
 }
 
 module_init(mtty_pdev_init);
